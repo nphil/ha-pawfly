@@ -784,6 +784,36 @@ class PawflyLink:
         info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
         return info is not None and info.time > moment
 
+    def _holder_full_of_other_links(self, holder: str) -> bool:
+        """Return True when every slot on ``holder`` is actively allocated to sibling BLE devices."""
+        if not holder:
+            return False
+        with contextlib.suppress(Exception):
+            from habluetooth import get_manager  # noqa: PLC0415
+
+            wanted = holder.strip().lower()
+            holder_sources: set[str] = {wanted}
+            for scanner in bluetooth.async_current_scanners(self.hass) or ():
+                for attr in ("adapter", "source", "name"):
+                    val = getattr(scanner, attr, None)
+                    if isinstance(val, str) and (
+                        val.strip().lower() == wanted or val.split(" (")[0].strip().lower() == wanted
+                    ):
+                        src = getattr(scanner, "source", None)
+                        if isinstance(src, str):
+                            holder_sources.add(src.strip().lower())
+            target_mac = self.address.strip().upper()
+            for alloc in get_manager().async_current_allocations() or ():
+                src = str(getattr(alloc, "source", "") or "").strip().lower()
+                if src not in holder_sources:
+                    continue
+                slots = int(getattr(alloc, "slots", 0) or 0)
+                free = int(getattr(alloc, "free", 0) or 0)
+                allocated = {str(a).strip().upper() for a in (getattr(alloc, "allocated", None) or ())}
+                if slots > 0 and free == 0 and target_mac not in allocated and len(allocated) >= slots:
+                    return True
+        return False
+
     async def _free_silent_ghost(self) -> None:
         """Free the light from a ghost link on the proxy that last held it, once it has gone silent.
 
@@ -801,10 +831,14 @@ class PawflyLink:
             self._next_ghost_try = self._silent_since + GHOST_SILENCE
         if now < self._next_ghost_try:
             return
+        holder = self._last_holder()
+        if holder and self._holder_full_of_other_links(holder):
+            self._next_ghost_try = now + GHOST_SILENCE
+            self.last_ghost_try = f"silent; all slots on {holder} carry other active links"
+            return
         pause = GHOST_RETRY[min(self._ghost_tries, len(GHOST_RETRY) - 1)]
         self._next_ghost_try = now + pause
         self._ghost_tries += 1
-        holder = self._last_holder()
         service = f"{slugify(holder)}_{GHOST_ACTION}" if holder else ""
         if not service or not self.hass.services.has_service("esphome", service):
             self.last_ghost_try = f"silent; {holder or 'no proxy known'} cannot free a link"
